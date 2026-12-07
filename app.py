@@ -2,9 +2,12 @@
 import os
 import logging
 import threading
+from contextlib import contextmanager
 
 import psycopg2
-from flask import Flask, jsonify, send_from_directory
+from psycopg2.extras import RealDictCursor
+
+from flask import Flask, jsonify
 
 from telegram import (
     Update,
@@ -19,36 +22,38 @@ from telegram.ext import (
     ContextTypes,
 )
 
-# =========================
-# CONFIG
-# =========================
+# ---------------- CONFIG ----------------
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+DATABASE_URL = os.environ["DATABASE_URL"]
+WEBAPP_URL = os.environ["WEBAPP_URL"].rstrip("/")
+OWNER_ID = int(os.environ["OWNER_ID"])
 
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    format="%(asctime)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-WEBAPP_URL = os.environ["WEBAPP_URL"]
-DATABASE_URL = os.environ["DATABASE_URL"]
-OWNER_ID = int(os.environ["OWNER_ID"])
-PORT = int(os.environ.get("PORT", "10000"))
-
-app = Flask(__name__, static_folder="webapp")
+app = Flask(__name__)
 
 
-# =========================
-# DATABASE
-# =========================
+# ---------------- DATABASE ----------------
 
+@contextmanager
 def db():
-    return psycopg2.connect(DATABASE_URL)
+    conn = psycopg2.connect(DATABASE_URL)
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db():
-    conn = db()
-
-    try:
+    with db() as conn:
         with conn.cursor() as cur:
 
             cur.execute("""
@@ -56,56 +61,57 @@ def init_db():
                     telegram_id BIGINT PRIMARY KEY,
                     username TEXT,
                     first_name TEXT,
-                    status TEXT NOT NULL DEFAULT 'pending',
-                    points INTEGER NOT NULL DEFAULT 0,
-                    xp INTEGER NOT NULL DEFAULT 0,
-                    created_at TIMESTAMPTZ DEFAULT NOW()
+                    status TEXT DEFAULT 'pending',
+                    points INTEGER DEFAULT 0,
+                    xp INTEGER DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
+            """)
+
+            # إصلاح الجداول القديمة دون حذف بياناتها
+            cur.execute("""
+                ALTER TABLE players
+                ADD COLUMN IF NOT EXISTS first_name TEXT
+            """)
+
+            cur.execute("""
+                ALTER TABLE players
+                ADD COLUMN IF NOT EXISTS username TEXT
+            """)
+
+            cur.execute("""
+                ALTER TABLE players
+                ADD COLUMN IF NOT EXISTS status TEXT DEFAULT 'pending'
+            """)
+
+            cur.execute("""
+                ALTER TABLE players
+                ADD COLUMN IF NOT EXISTS points INTEGER DEFAULT 0
+            """)
+
+            cur.execute("""
+                ALTER TABLE players
+                ADD COLUMN IF NOT EXISTS xp INTEGER DEFAULT 0
             """)
 
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS access_requests (
                     telegram_id BIGINT PRIMARY KEY
-                    REFERENCES players(telegram_id)
-                    ON DELETE CASCADE,
-                    status TEXT NOT NULL DEFAULT 'pending',
-                    requested_at TIMESTAMPTZ DEFAULT NOW(),
-                    reviewed_at TIMESTAMPTZ
+                        REFERENCES players(telegram_id) ON DELETE CASCADE,
+                    status TEXT DEFAULT 'pending',
+                    requested_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    reviewed_at TIMESTAMP
                 )
             """)
 
-        conn.commit()
-        logging.info("Database initialized successfully")
-
-    finally:
-        conn.close()
+    logging.info("Database initialized successfully")
 
 
-def get_player(telegram_id):
-    conn = db()
-
-    try:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT status FROM players WHERE telegram_id = %s",
-                (telegram_id,)
-            )
-            return cur.fetchone()
-
-    finally:
-        conn.close()
-
+# ---------------- PLAYER REGISTRATION ----------------
 
 def register_player(user):
-    conn = db()
-
-    try:
+    with db() as conn:
         with conn.cursor() as cur:
-
-            if user.id == OWNER_ID:
-                status = "approved"
-            else:
-                status = "pending"
 
             cur.execute("""
                 INSERT INTO players (
@@ -115,466 +121,256 @@ def register_player(user):
                     status
                 )
                 VALUES (%s, %s, %s, %s)
-
                 ON CONFLICT (telegram_id)
                 DO UPDATE SET
                     username = EXCLUDED.username,
                     first_name = EXCLUDED.first_name
+                RETURNING status
             """, (
                 user.id,
                 user.username,
                 user.first_name,
-                status
+                "approved" if user.id == OWNER_ID else "pending",
             ))
 
-            cur.execute("""
-                SELECT status
-                FROM players
-                WHERE telegram_id = %s
-            """, (user.id,))
+            row = cur.fetchone()
+            status = row[0]
 
-            player_status = cur.fetchone()[0]
-
-            request_created = False
-
-            if player_status == "pending":
-
+            if user.id != OWNER_ID and status == "pending":
                 cur.execute("""
-                    INSERT INTO access_requests (
-                        telegram_id,
-                        status
-                    )
+                    INSERT INTO access_requests (telegram_id, status)
                     VALUES (%s, 'pending')
-                    ON CONFLICT (telegram_id) DO NOTHING
+                    ON CONFLICT (telegram_id)
+                    DO UPDATE SET
+                        status = 'pending',
+                        requested_at = CURRENT_TIMESTAMP
+                    WHERE access_requests.status != 'pending'
                 """, (user.id,))
 
-                request_created = cur.rowcount == 1
-
-        conn.commit()
-
-        return player_status, request_created
-
-    except Exception:
-        conn.rollback()
-        raise
-
-    finally:
-        conn.close()
+            return status
 
 
-# =========================
-# KEYBOARDS
-# =========================
+# ---------------- KEYBOARDS ----------------
 
-def game_keyboard():
+def approved_keyboard():
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
-                "♛ فتح GUESS ARENA V2",
+                "🎮 دخول GUESS ARENA",
                 web_app=WebAppInfo(url=WEBAPP_URL)
             )
         ]
     ])
 
 
-def request_keyboard(telegram_id):
+def request_keyboard(user_id):
     return InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
                 "✅ قبول",
-                callback_data=f"approve:{telegram_id}"
+                callback_data=f"approve:{user_id}"
             ),
             InlineKeyboardButton(
                 "❌ رفض",
-                callback_data=f"reject:{telegram_id}"
-            )
+                callback_data=f"reject:{user_id}"
+            ),
         ]
     ])
 
 
-# =========================
-# START COMMAND
-# =========================
+# ---------------- START ----------------
 
-async def start(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
 
-    if user is None or update.effective_message is None:
-        return
-
     try:
-        status, request_created = register_player(user)
+        status = register_player(user)
+
+        if user.id == OWNER_ID:
+            await update.message.reply_text(
+                "👑 أهلاً بك يا مدير GUESS ARENA V2.",
+                reply_markup=approved_keyboard(),
+            )
+            return
+
+        if status == "approved":
+            await update.message.reply_text(
+                "✅ تم قبول حسابك!\nاضغط للدخول إلى اللعبة.",
+                reply_markup=approved_keyboard(),
+            )
+            return
+
+        if status == "rejected":
+            await update.message.reply_text(
+                "❌ تم رفض طلب الدخول."
+            )
+            return
+
+        await update.message.reply_text(
+            "⏳ تم تسجيل طلبك، انتظر موافقة المدير."
+        )
+
+        await context.bot.send_message(
+            chat_id=OWNER_ID,
+            text=(
+                "👤 طلب انضمام جديد\n\n"
+                f"الاسم: {user.first_name}\n"
+                f"المعرف: @{user.username or 'بدون'}\n"
+                f"ID: {user.id}"
+            ),
+            reply_markup=request_keyboard(user.id),
+        )
 
     except Exception:
         logging.exception("Player registration failed")
-
-        await update.effective_message.reply_text(
+        await update.message.reply_text(
             "حدث خطأ أثناء تسجيل الحساب. حاول مرة ثانية."
         )
+
+
+# ---------------- OWNER COMMANDS ----------------
+
+async def owner(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        await update.message.reply_text("هذه الميزة للمدير فقط.")
         return
 
-    if user.id == OWNER_ID:
-
-        await update.effective_message.reply_text(
-            "♛ أهلاً بك أيها المالك!\n\n"
-            "تم التعرف على حسابك بنجاح.\n"
-            "استخدم /owner للوحة الإدارة.\n"
-            "استخدم /requests لطلبات الانضمام.",
-            reply_markup=game_keyboard()
-        )
-
-        return
-
-    if status == "approved":
-
-        await update.effective_message.reply_text(
-            "✅ تم قبول حسابك!\n\n"
-            "أهلاً بك في GUESS ARENA V2.",
-            reply_markup=game_keyboard()
-        )
-
-    elif status == "pending":
-
-        await update.effective_message.reply_text(
-            "⏳ تم تسجيل طلب انضمامك.\n\n"
-            "طلبك بانتظار موافقة المالك."
-        )
-
-        if request_created:
-
-            try:
-                name = user.first_name or "لا يوجد"
-                username = (
-                    f"@{user.username}"
-                    if user.username
-                    else "لا يوجد"
-                )
-
-                await context.bot.send_message(
-                    chat_id=OWNER_ID,
-                    text=(
-                        "📩 طلب انضمام جديد\n\n"
-                        f"الاسم: {name}\n"
-                        f"المستخدم: {username}\n"
-                        f"ID: {user.id}"
-                    ),
-                    reply_markup=request_keyboard(user.id)
-                )
-
-            except Exception:
-                logging.exception(
-                    "Could not notify owner about request"
-                )
-
-    else:
-
-        await update.effective_message.reply_text(
-            "❌ تم رفض طلب انضمامك."
-        )
-
-
-# =========================
-# OWNER COMMAND
-# =========================
-
-async def owner_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-
-    user = update.effective_user
-
-    if user is None or user.id != OWNER_ID:
-        await update.effective_message.reply_text(
-            "هذه الميزة للمالك فقط."
-        )
-        return
-
-    conn = db()
-
-    try:
+    with db() as conn:
         with conn.cursor() as cur:
-
-            cur.execute("SELECT COUNT(*) FROM players")
-            total = cur.fetchone()[0]
-
-            cur.execute("""
-                SELECT COUNT(*)
-                FROM players
-                WHERE status = 'approved'
-            """)
-            approved = cur.fetchone()[0]
-
-            cur.execute("""
-                SELECT COUNT(*)
-                FROM players
-                WHERE status = 'pending'
-            """)
-            pending = cur.fetchone()[0]
-
-        await update.effective_message.reply_text(
-            "♛ لوحة إدارة GUESS ARENA V2\n\n"
-            f"👥 إجمالي اللاعبين: {total}\n"
-            f"✅ المقبولون: {approved}\n"
-            f"⏳ بانتظار الموافقة: {pending}\n\n"
-            "📩 /requests - طلبات الانضمام"
-        )
-
-    finally:
-        conn.close()
-
-
-# =========================
-# REQUESTS COMMAND
-# =========================
-
-async def requests_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
-
-    user = update.effective_user
-
-    if user is None or user.id != OWNER_ID:
-        await update.effective_message.reply_text(
-            "هذه الميزة للمالك فقط."
-        )
-        return
-
-    conn = db()
-
-    try:
-        with conn.cursor() as cur:
-
             cur.execute("""
                 SELECT
-                    p.telegram_id,
-                    p.first_name,
-                    p.username
-                FROM players p
-                JOIN access_requests r
-                ON p.telegram_id = r.telegram_id
-                WHERE r.status = 'pending'
-                ORDER BY r.requested_at ASC
-                LIMIT 30
+                    COUNT(*),
+                    COUNT(*) FILTER (WHERE status = 'approved'),
+                    COUNT(*) FILTER (WHERE status = 'pending')
+                FROM players
             """)
+            total, approved, pending = cur.fetchone()
 
-            requests = cur.fetchall()
-
-    finally:
-        conn.close()
-
-    if not requests:
-
-        await update.effective_message.reply_text(
-            "لا توجد طلبات انضمام معلقة حاليًا."
-        )
-        return
-
-    await update.effective_message.reply_text(
-        f"📩 طلبات الانضمام المعلقة: {len(requests)}"
+    await update.message.reply_text(
+        "👑 لوحة إدارة GUESS ARENA V2\n\n"
+        f"👥 إجمالي اللاعبين: {total}\n"
+        f"✅ المقبولين: {approved}\n"
+        f"⏳ بانتظار الموافقة: {pending}\n\n"
+        "استخدم /requests لمراجعة الطلبات."
     )
 
-    for telegram_id, first_name, username in requests:
 
-        name = first_name or "لا يوجد"
-        username_text = (
-            f"@{username}"
-            if username
-            else "لا يوجد"
+async def requests_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id != OWNER_ID:
+        await update.message.reply_text("هذه الميزة للمدير فقط.")
+        return
+
+    with db() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute("""
+                SELECT telegram_id, username, first_name
+                FROM players
+                WHERE status = 'pending'
+                ORDER BY created_at ASC
+            """)
+            players = cur.fetchall()
+
+    if not players:
+        await update.message.reply_text("لا توجد طلبات معلقة حالياً.")
+        return
+
+    for player in players:
+        user_id = player["telegram_id"]
+        name = player["first_name"] or "بدون اسم"
+        username = player["username"] or "بدون معرف"
+
+        await update.message.reply_text(
+            f"👤 {name}\n@{username}\nID: {user_id}",
+            reply_markup=request_keyboard(user_id),
         )
 
-        await update.effective_message.reply_text(
-            f"👤 الاسم: {name}\n"
-            f"المستخدم: {username_text}\n"
-            f"ID: {telegram_id}",
-            reply_markup=request_keyboard(telegram_id)
-        )
 
-
-# =========================
-# APPROVE / REJECT
-# =========================
+# ---------------- APPROVE / REJECT ----------------
 
 async def handle_request(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE
 ):
-
     query = update.callback_query
 
-    if query is None:
-        return
-
     if query.from_user.id != OWNER_ID:
-
-        await query.answer(
-            "هذه الأزرار للمالك فقط.",
-            show_alert=True
-        )
+        await query.answer("هذه الأزرار للمدير فقط.", show_alert=True)
         return
 
     await query.answer()
 
-    try:
-        action, telegram_id_text = query.data.split(":", 1)
-        telegram_id = int(telegram_id_text)
+    action, user_id_text = query.data.split(":")
+    user_id = int(user_id_text)
 
-    except (ValueError, AttributeError):
-        await query.edit_message_text(
-            "حدث خطأ في بيانات الطلب."
-        )
+    if action == "approve":
+        new_status = "approved"
+    elif action == "reject":
+        new_status = "rejected"
+    else:
         return
 
-    if action not in ("approve", "reject"):
-        await query.edit_message_text(
-            "عملية غير معروفة."
-        )
-        return
-
-    new_status = (
-        "approved" if action == "approve"
-        else "rejected"
-    )
-
-    conn = db()
-
-    try:
+    with db() as conn:
         with conn.cursor() as cur:
-
-            cur.execute("""
-                SELECT status
-                FROM access_requests
-                WHERE telegram_id = %s
-            """, (telegram_id,))
-
-            request = cur.fetchone()
-
-            if not request or request[0] != "pending":
-
-                await query.edit_message_text(
-                    "تمت معالجة هذا الطلب مسبقًا."
-                )
-                return
-
             cur.execute("""
                 UPDATE players
                 SET status = %s
                 WHERE telegram_id = %s
-            """, (new_status, telegram_id))
+            """, (new_status, user_id))
 
             cur.execute("""
                 UPDATE access_requests
                 SET status = %s,
-                    reviewed_at = NOW()
+                    reviewed_at = CURRENT_TIMESTAMP
                 WHERE telegram_id = %s
-            """, (new_status, telegram_id))
+            """, (new_status, user_id))
 
-        conn.commit()
-
-    except Exception:
-        conn.rollback()
-        logging.exception("Request review failed")
-
-        await query.edit_message_text(
-            "حدث خطأ أثناء معالجة الطلب."
+    if new_status == "approved":
+        await context.bot.send_message(
+            chat_id=user_id,
+            text="✅ تمت الموافقة على حسابك!",
+            reply_markup=approved_keyboard(),
         )
-        return
-
-    finally:
-        conn.close()
-
-    if action == "approve":
-
-        await query.edit_message_text(
-            f"✅ تمت الموافقة على اللاعب {telegram_id}."
-        )
-
-        try:
-            await context.bot.send_message(
-                chat_id=telegram_id,
-                text=(
-                    "🎉 تمت الموافقة على طلب انضمامك!\n"
-                    "أرسل /start لفتح اللعبة."
-                ),
-                reply_markup=game_keyboard()
-            )
-
-        except Exception:
-            logging.exception(
-                "Could not notify approved player"
-            )
-
+        await query.edit_message_text("✅ تمت الموافقة على اللاعب.")
     else:
-
-        await query.edit_message_text(
-            f"❌ تم رفض طلب اللاعب {telegram_id}."
+        await context.bot.send_message(
+            chat_id=user_id,
+            text="❌ تم رفض طلب الدخول."
         )
-
-        try:
-            await context.bot.send_message(
-                chat_id=telegram_id,
-                text="تم رفض طلب انضمامك إلى GUESS ARENA V2."
-            )
-
-        except Exception:
-            logging.exception(
-                "Could not notify rejected player"
-            )
+        await query.edit_message_text("❌ تم رفض اللاعب.")
 
 
-# =========================
-# WEB SERVER
-# =========================
+# ---------------- FLASK ----------------
 
 @app.route("/")
 def home():
-    return send_from_directory("webapp", "index.html")
+    return "GUESS ARENA V2 is running"
 
 
 @app.route("/health")
 def health():
-    return jsonify({
-        "status": "ok",
-        "project": "GUESS ARENA V2"
-    })
+    return jsonify({"status": "ok"})
 
 
-def run_web():
-
-    app.run(
-        host="0.0.0.0",
-        port=PORT,
-        use_reloader=False
-    )
+def run_flask():
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 10000)))
 
 
-# =========================
-# MAIN
-# =========================
+# ---------------- MAIN ----------------
 
 def main():
-
     init_db()
 
     threading.Thread(
-        target=run_web,
+        target=run_flask,
         daemon=True
     ).start()
 
     bot = Application.builder().token(BOT_TOKEN).build()
 
     bot.add_handler(CommandHandler("start", start))
-    bot.add_handler(CommandHandler("owner", owner_command))
-    bot.add_handler(CommandHandler("requests", requests_command))
-
-    bot.add_handler(
-        CallbackQueryHandler(handle_request)
-    )
+    bot.add_handler(CommandHandler("owner", owner))
+    bot.add_handler(CommandHandler("requests", requests_cmd))
+    bot.add_handler(CallbackQueryHandler(handle_request))
 
     logging.info("GUESS ARENA V2 is running")
 
