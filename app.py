@@ -66,6 +66,16 @@ def init_db():
                     xp INTEGER DEFAULT 0,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
+            """)            cur.execute("""
+                ALTER TABLE players
+                ALTER COLUMN created_at
+                SET DEFAULT CURRENT_TIMESTAMP
+            """)
+
+            cur.execute("""
+                UPDATE players
+                SET created_at = CURRENT_TIMESTAMP
+                WHERE created_at IS NULL
             """)
 
             # إصلاح الجداول القديمة دون حذف بياناتها
