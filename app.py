@@ -57,16 +57,16 @@ def init_db():
     with db() as conn:
         with conn.cursor() as cur:
 
+                        cur.execute("""
+                ALTER TABLE players
+                ALTER COLUMN created_at
+                SET DEFAULT (EXTRACT(EPOCH FROM NOW())::BIGINT)
+            """)
+
             cur.execute("""
-                CREATE TABLE IF NOT EXISTS players (
-                    telegram_id BIGINT PRIMARY KEY,
-                    username TEXT,
-                    first_name TEXT,
-                    status TEXT DEFAULT 'pending',
-                    points INTEGER DEFAULT 0,
-                    xp INTEGER DEFAULT 0,
-                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
+                UPDATE players
+                SET created_at = EXTRACT(EPOCH FROM NOW())::BIGINT
+                WHERE created_at IS NULL
             """)
 
             cur.execute("""
