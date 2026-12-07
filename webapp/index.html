@@ -1,0 +1,156 @@
+
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#090611">
+  <title>GUESS ARENA V2</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * {
+      box-sizing: border-box;
+      font-family: Arial, sans-serif;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: radial-gradient(circle at top, #281044, #090611 65%);
+      color: white;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      padding: 20px;
+    }
+
+    .container {
+      width: 100%;
+      max-width: 420px;
+      text-align: center;
+    }
+
+    .logo {
+      font-size: 65px;
+      margin-bottom: 5px;
+      color: #d5a9ff;
+      text-shadow: 0 0 25px #9d35ff;
+    }
+
+    h1 {
+      color: #d9b36c;
+      font-size: 29px;
+      letter-spacing: 2px;
+      margin: 5px 0;
+    }
+
+    .subtitle {
+      color: #b7a9c9;
+      margin-bottom: 30px;
+    }
+
+    .panel {
+      background: rgba(25, 16, 39, 0.95);
+      border: 1px solid #7040a0;
+      border-radius: 18px;
+      padding: 25px 18px;
+      box-shadow: 0 0 30px #6b21a833;
+    }
+
+    .status {
+      color: #cbb4e8;
+      background: #321b48;
+      border-radius: 10px;
+      padding: 13px;
+      margin: 15px 0;
+      font-size: 14px;
+    }
+
+    .button {
+      display: block;
+      width: 100%;
+      border: none;
+      border-radius: 12px;
+      padding: 15px;
+      margin-top: 15px;
+      background: linear-gradient(90deg, #7135b5, #a34de0);
+      color: white;
+      font-size: 17px;
+      font-weight: bold;
+    }
+
+    .button:active {
+      transform: scale(.98);
+    }
+
+    .footer {
+      color: #80738e;
+      font-size: 12px;
+      margin-top: 22px;
+    }
+  </style>
+</head>
+<body>
+
+  <main class="container">
+    <div class="logo">♛</div>
+
+    <h1>GUESS ARENA</h1>
+    <div class="subtitle">V2 — ساحة التحدي</div>
+
+    <section class="panel">
+      <h2>أهلاً بك في الساحة</h2>
+
+      <p>استعد للتحدي واختبر ذكاءك!</p>
+
+      <div class="status" id="status">
+        جارٍ فحص الاتصال...
+      </div>
+
+      <button class="button" onclick="checkConnection()">
+        فحص الاتصال
+      </button>
+    </section>
+
+    <div class="footer">
+      GUESS ARENA V2 © 2026
+    </div>
+  </main>
+
+  <script>
+    const tg = window.Telegram?.WebApp;
+
+    if (tg) {
+      tg.ready();
+      tg.expand();
+
+      document.getElementById("status").textContent =
+        tg.initData
+          ? "تم فتح اللعبة من تيليجرام"
+          : "تم فتح الواجهة — بانتظار بيانات تيليجرام";
+    } else {
+      document.getElementById("status").textContent =
+        "الواجهة تعمل خارج تيليجرام";
+    }
+
+    async function checkConnection() {
+      const status = document.getElementById("status");
+      status.textContent = "جارٍ فحص الاتصال...";
+
+      try {
+        const response = await fetch("/health");
+        const data = await response.json();
+
+        status.textContent = response.ok
+          ? "الاتصال ناجح ✓ — " + data.project
+          : "تعذر الاتصال بالخادم";
+      } catch (error) {
+        status.textContent = "تعذر الوصول إلى الخادم";
+      }
+    }
+
+    checkConnection();
+  </script>
+
+</body>
+</html>
