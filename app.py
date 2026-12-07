@@ -52,6 +52,7 @@ def db():
         conn.close()
 
 
+
 def init_db():
     with db() as conn:
         with conn.cursor() as cur:
@@ -66,11 +67,25 @@ def init_db():
                     xp INTEGER DEFAULT 0,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
-            """)            cur.execute("""
+            """)
+
+            cur.execute("""
+                ALTER TABLE players
+                ADD COLUMN IF NOT EXISTS first_name TEXT
+            """)
+
+            cur.execute("""
                 ALTER TABLE players
                 ALTER COLUMN created_at
                 SET DEFAULT CURRENT_TIMESTAMP
             """)
+
+            cur.execute("""
+                UPDATE players
+                SET created_at = CURRENT_TIMESTAMP
+                WHERE created_at IS NULL
+            """)
+
 
             cur.execute("""
                 UPDATE players
