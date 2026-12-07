@@ -4,7 +4,12 @@ import logging
 import threading
 
 from flask import Flask, jsonify, send_from_directory
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
+from telegram import (
+    Update,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    WebAppInfo,
+)
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -18,6 +23,7 @@ logging.basicConfig(
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 WEBAPP_URL = os.environ["WEBAPP_URL"]
+OWNER_ID = int(os.environ["OWNER_ID"])
 PORT = int(os.environ.get("PORT", "10000"))
 
 app = Flask(__name__, static_folder="webapp")
@@ -30,10 +36,20 @@ def home():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "project": "GUESS ARENA V2"})
+    return jsonify({
+        "status": "ok",
+        "project": "GUESS ARENA V2"
+    })
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+
+    if user is None:
+        return
+
+    is_owner = user.id == OWNER_ID
+
     keyboard = InlineKeyboardMarkup([
         [
             InlineKeyboardButton(
@@ -43,10 +59,42 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ]
     ])
 
+    if is_owner:
+        message = (
+            "♛ أهلًا بك أيها المالك!\n\n"
+            "تم التعرف على حساب المالك بنجاح.\n"
+            "GUESS ARENA V2 جاهزة للإعداد."
+        )
+    else:
+        message = (
+            "♛ أهلًا بك في GUESS ARENA V2\n\n"
+            "ساحة التحدي الجديدة جاهزة للانطلاق!"
+        )
+
     await update.message.reply_text(
-        "♛ أهلًا بك في GUESS ARENA V2\n\n"
-        "ساحة التحدي الجديدة جاهزة للانطلاق!",
+        message,
         reply_markup=keyboard
+    )
+
+
+async def owner_command(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE
+):
+    user = update.effective_user
+
+    if user is None or user.id != OWNER_ID:
+        await update.message.reply_text(
+            "هذه الميزة مخصصة للمالك فقط."
+        )
+        return
+
+    await update.message.reply_text(
+        "♛ لوحة المالك\n\n"
+        "حالة البوت: يعمل\n"
+        "المشروع: GUESS ARENA V2\n"
+        "صلاحية المالك: مفعّلة\n\n"
+        "سيتم إضافة أدوات الإدارة في الخطوات القادمة."
     )
 
 
@@ -65,9 +113,12 @@ def main():
     ).start()
 
     bot = Application.builder().token(BOT_TOKEN).build()
+
     bot.add_handler(CommandHandler("start", start))
+    bot.add_handler(CommandHandler("owner", owner_command))
 
     logging.info("GUESS ARENA V2 is running")
+
     bot.run_polling()
 
 
